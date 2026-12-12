@@ -9,7 +9,7 @@ from .config import HISTORY_START, RAW_DIR, ROOT
 from .dataset import HORIZONS, STEP, build_table, load_events
 from .nebo import load_events as load_nebo
 from .radar import label_history
-from .model import Config, Split, evaluate, fit
+from .model import SHORT_HORIZONS, Config, Split, evaluate, fit
 
 MODELS_PATH = ROOT / "data" / "models.pkl"
 LIVE_MODEL_PATH = ROOT / "data" / "live_model.pkl"
@@ -43,12 +43,15 @@ def train(config: Config) -> None:
     suffix = "" if config.target == "start" else "_clear"
     MODELS_PATH.with_stem(MODELS_PATH.stem + suffix).write_bytes(pickle.dumps({"config": config, "models": models}))
     REPORT_DIR.mkdir(exist_ok=True)
+    calibration = f"{config.calib_days} days before it ({config.calibration})"
+    if config.short_clear_partner:
+        calibration += " for 3h and 6h. The 15m, 30m and 1h ensemble uses resolved outcomes through the start of the test"
     lines = [
         f"# Final test: {config.name}",
         "",
         f"Target: {'siren starts (rows not under alert)' if config.target == 'start' else 'all-clear (rows under alert)'}. "
         f"Data until {test_end:%Y-%m-%d %H:%M} UTC, {len(table):,} rows, forecast every {config.step_minutes} min. Test window: last 14 days, "
-        f"calibration: {config.calib_days} days before it ({config.calibration}), training: everything earlier.",
+        f"calibration: {calibration}.",
         "",
         "Lower is better for brier, log_loss, ece; higher for auc.",
         "",
@@ -68,7 +71,7 @@ FRESH_CALIBRATED = ("3h", "6h")
 
 def fit_live(config: Config, clear_config: Config) -> None:
     """Refit the start and all-clear configs on all data for live use: train on everything but the last calib_days,
-    calibrate on those. The final-test models leave out the latest 14 days; tactics drift, so live uses them too.
+    calibrate on those. The short all-clear models train through the last complete label window.
     Also fits a "fresh" pair for the page's model toggle (bundle keys untested_*): trained on everything up to the last
     post, no calibration hold-out, raw LightGBM probabilities, except siren starts at FRESH_CALIBRATED horizons, which go
     through the careful model's calibrator.
@@ -78,16 +81,24 @@ def fit_live(config: Config, clear_config: Config) -> None:
     table = load_table(with_radar=False, step=pd.Timedelta(minutes=min(config.step_minutes, clear_config.step_minutes)))
     end = table["ts"].max()
 
-    def fit_all(c: Config, untested: bool = False) -> dict:
-        split = Split(end, end, end) if untested else Split.ending(end, test_days=0, calib_days=c.calib_days)
-        c = dataclasses.replace(c, calibration="none") if untested else c
-        return {h: fit(table, h, split, c) for h in HORIZONS}
+    def fit_pair(c: Config) -> tuple[dict, dict]:
+        split = Split.ending(end, test_days=0, calib_days=c.calib_days)
+        models = {h: fit(table, h, split, c) for h in HORIZONS}
+        fresh_config = dataclasses.replace(c, calibration="none", short_clear_partner=None)
+        fresh = {}
+        for h in HORIZONS:
+            if c.short_clear_partner and h in SHORT_HORIZONS:
+                fresh[h] = models[h].members[0]
+            else:
+                fresh[h] = fit(table, h, Split(end, end, end), fresh_config)
+        return models, fresh
 
-    models, fresh = fit_all(config), fit_all(config, True)
+    models, fresh = fit_pair(config)
+    clear, fresh_clear = fit_pair(clear_config)
     for h in FRESH_CALIBRATED:
         fresh[h] = dataclasses.replace(fresh[h], calibrator=models[h].calibrator)
-    bundle = {"config": config, "models": models, "clear_config": clear_config, "clear_models": fit_all(clear_config),
-              "untested_models": fresh, "untested_clear_models": fit_all(clear_config, True), "data_end": end}
+    bundle = {"config": config, "models": models, "clear_config": clear_config, "clear_models": clear,
+              "untested_models": fresh, "untested_clear_models": fresh_clear, "data_end": end}
     tmp = LIVE_MODEL_PATH.with_suffix(".tmp")  # write then rename, so a running live mode never reads half a file
     tmp.write_bytes(pickle.dumps(bundle))
     tmp.replace(LIVE_MODEL_PATH)

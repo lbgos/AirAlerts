@@ -40,3 +40,25 @@ def test_groups_by_horizon_override():
     cfg = Config("t", groups=("time",), groups_by_horizon={"15m": ("time", "spatial")})
     assert features_for(cfg, "15m", columns) == ["region", "hour", "weekday", "sw_near"]
     assert features_for(cfg, "6h", columns) == ["region", "hour", "weekday"]
+
+
+def test_short_clear_blend_uses_only_resolved_outcomes():
+    from dataclasses import replace
+
+    import pandas as pd
+
+    from ua_alert_forecast.model import Ensemble, Split, fit
+
+    ts = pd.date_range("2026-11-01", periods=240, freq="5min", tz="UTC")
+    split = Split(ts[80], ts[160], ts[-1])
+    # In the last training block, short alerts become more common. Outcomes after the cutoff are unknown.
+    y = np.r_[np.tile([0, 0, 0, 1], 20), np.tile([1, 1, 1, 0], 19), np.zeros(84)]
+    table = pd.DataFrame({"ts": ts, "active": True, "places_count": 1, "phase_total_active": 1, "yc_15m": y})
+    config = Config("local", target="clear", groups=("places",), calibration="none", half_life_days=float("inf"),
+                    lgbm={"n_estimators": 1, "n_jobs": 1, "subsample_freq": 0})
+    partner = replace(config, groups=("phase",))
+    blend = fit(table, "15m", split, replace(config, short_clear_partner=partner))
+    assert isinstance(blend, Ensemble)
+    assert [m.features for m in blend.members] == [["places_count"], ["phase_total_active"]]
+    resolved = table.ts + pd.Timedelta(minutes=15) <= split.calib_end
+    np.testing.assert_allclose(blend.predict(table.tail(1)), table.loc[resolved, "yc_15m"].mean())

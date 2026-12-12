@@ -34,11 +34,11 @@ LABEL_CHANNEL = "UkraineAlarmSignal"
 
 def load_table(step_minutes: int, extra: str | None) -> pd.DataFrame:
     """Cached feature table. The base table is built once per grid step; a plugin's columns are cached next to it."""
-    cache = DATA / f"table_{step_minutes}m_places.parquet"
+    cache = DATA / f"table_{step_minutes}m_phase.parquet"
     if not cache.exists() or cache.stat().st_mtime < (RAW_DIR / f"{LABEL_CHANNEL}.jsonl").stat().st_mtime:
         events = load_events(RAW_DIR / f"{LABEL_CHANNEL}.jsonl")
         start = max(events["ts"].min(), pd.Timestamp(HISTORY_START)) + pd.Timedelta(hours=24)
-        table = build_table(events, start, events["ts"].max(), keep_active=True, step=pd.Timedelta(minutes=step_minutes))
+        table = build_table(events, start, events["ts"].max(), keep_active=True, step=pd.Timedelta(minutes=step_minutes), compact=True)
         table.to_parquet(cache, index=False)
     table = pd.read_parquet(cache)
     if extra:

@@ -30,6 +30,7 @@ HORIZONS: dict[Horizon, pd.Timedelta] = {
 }
 STEP = pd.Timedelta(minutes=15)
 THREAT_GROUPS = {"drone": ["drone"], "kab": ["kab"], "missile": ["high_speed"], "other": ["shelling", "explosions", "recon", "aviation"]}
+SERIES_KEYS = ("start", "end", "threat", "downgrade", "red", "yellow", *THREAT_GROUPS)
 WINDOWS = {"30m": pd.Timedelta(minutes=30), "1h": pd.Timedelta(hours=1), "3h": pd.Timedelta(hours=3)}
 RECENT = pd.Timedelta(minutes=10)  # window of the last-minutes features (group "recent"), aimed at the 15m horizon
 
@@ -269,6 +270,26 @@ _NEIGHBORS = np.array([[n in NEIGHBORS[r] for n in REGIONS] for r in REGIONS], d
 _RING2 = np.array([[n in RING2[r] for n in REGIONS] for r in REGIONS], dtype=np.float32)
 
 
+def clearance_features(places: dict[str, np.ndarray], count: Callable[[str, int], np.ndarray],
+                       age: Callable[[str], np.ndarray]) -> dict[str, np.ndarray]:
+    """District-level overlap, level changes and partial clears for the short all-clear horizons."""
+    active, red = places["places_count"], places["places_red"]
+    ends = count("end", 5)
+    return {
+        "phase_nb_active": _NEIGHBORS @ active,
+        "phase_total_active": np.broadcast_to(active.sum(axis=0), active.shape),
+        "phase_start_spread": places["places_oldest"] - places["places_youngest"],
+        "phase_since_yellow": age("yellow"),
+        "phase_since_red": age("red"),
+        "phase_since_downgrade": age("downgrade"),
+        "phase_ends_5m": ends,
+        "phase_nb_ends_5m": _NEIGHBORS @ ends,
+        "phase_total_ends_5m": np.broadcast_to(ends.sum(axis=0), ends.shape),
+        "phase_nb_red": _NEIGHBORS @ red,
+        "phase_total_red": np.broadcast_to(red.sum(axis=0), red.shape),
+    }
+
+
 def regional_features(count: Callable[[str, int], np.ndarray], age: Callable[[str], np.ndarray],
                       active: np.ndarray, previous: np.ndarray, hour_ago: np.ndarray) -> dict[str, np.ndarray]:
     """Shared (region, time) features. Training searches the full grid, live looks up one instant."""
@@ -354,13 +375,16 @@ def build_table(
     active = {r: is_active(intervals[r], t) for r in REGIONS}
 
     # Partition once. All event series retain the chronological order of the input.
-    series = {key: {r: np.empty(0, dtype=np.int64) for r in REGIONS} for key in ("start", "end", "threat", *THREAT_GROUPS)}
+    series = {key: {r: np.empty(0, dtype=np.int64) for r in REGIONS} for key in SERIES_KEYS}
     for (kind, r), group in events.groupby(["kind", "oblast"], sort=False):
         if kind in series:
             series[kind][r] = group["ts"].array.as_unit("ns").asi8
         if kind == "threat":
             for key, kinds in THREAT_GROUPS.items():
                 series[key][r] = group.loc[group["detail"].isin(kinds), "ts"].array.as_unit("ns").asi8
+    for level in ("yellow", "red"):
+        for r, group in events[events.detail == level].groupby("oblast", sort=False):
+            series[level][r] = group["ts"].array.as_unit("ns").asi8
     starts = series["start"]
 
     def count(key: str, minutes: int) -> np.ndarray:
@@ -405,6 +429,10 @@ def build_table(
         nebo_times = {g: np.sort(nebo.loc[nebo["group"] == g, "ts"].to_numpy(dtype="datetime64[ns]").astype(np.int64)) for g in ("post", *NEBO_GROUPS)}
 
     by_region = events[events["kind"] != "threat"].groupby("oblast")
+    places = {r: place_features(by_region.get_group(r) if r in by_region.groups else events.iloc[:0], t) for r in REGIONS}
+    state = {k: np.stack([places[r][k] for r in REGIONS]) for k in ("places_count", "places_red", "places_oldest", "places_youngest")}
+    common.update(clearance_features(state, count, age))
+    del state
     ky = kyiv_features(events, t)
     ky_blank = kyiv_features_blank(ky)
     kyiv_time = grid.tz_convert("Europe/Kyiv")
@@ -442,7 +470,7 @@ def build_table(
         idx = np.searchsorted(iv[:, 0], t, side="left") - 1 if len(iv) else np.full(len(t), -1)
         cur_start = np.where(active[r], iv[np.maximum(idx, 0), 0] if len(iv) else 0, t)
         cur_end = np.where(active[r], iv[np.maximum(idx, 0), 1] if len(iv) else 0, 0)
-        f.update(place_features(by_region.get_group(r) if r in by_region.groups else events.iloc[:0], t))
+        f.update(places.pop(r))
         f["clr_alert_minutes"] = (t - cur_start) / 6e10
         f["clr_starts_in_alert"] = np.searchsorted(starts[r], t, side="left") - np.searchsorted(starts[r], cur_start, side="left")
         f.update({name: values[i] for name, values in common.items() if name.startswith("clr_")})
@@ -493,6 +521,7 @@ def feature_groups(columns) -> dict[str, list[str]]:
         "wave": [c for c in cols if c.startswith("wave_")],
         "clear": [c for c in cols if c.startswith("clr_") and not c.startswith("clr_radar_")],
         "places": [c for c in cols if c.startswith("places_")],
+        "phase": [c for c in cols if c.startswith("phase_")],
         "clear_radar": [c for c in cols if c.startswith("clr_radar_")],
         "recent": [c for c in cols if c.startswith("rc_")],
         "nebo": [c for c in cols if c.startswith("neb_")],

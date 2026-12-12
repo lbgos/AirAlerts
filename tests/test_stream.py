@@ -23,10 +23,17 @@ def test_partial_clear_and_previous_durations():
     update(70, f"🔴 {a}")
     f = update(75, f"🟡 {b}")
     assert f["places_count"][i] == 2 and f["places_red"][i] == 1
+    city = REGIONS.index("kyiv")
+    assert f["phase_nb_active"][city] == 2 and f["phase_nb_red"][city] == 1
+    assert np.isclose(f["phase_start_spread"][i], 15)
     f = update(80, f"🟡 Відбій червоної тривоги\n• {a}")
     assert f["places_count"][i] == 2 and f["places_red"][i] == 0
+    assert np.isclose(f["phase_since_downgrade"][i], 1 / 60)
+    assert f["phase_nb_red"][city] == 0
     f = update(85, f"🟢 {b}")
     assert f["active"][i] and f["places_count"][i] == 1
+    assert f["phase_nb_ends_5m"][city] == 1
+    assert f["phase_total_active"][i] == 1
     assert f["places_max_duration"][i] == 45
     assert np.isclose(f["places_oldest"][i], 25 + 1 / 60)
     assert not update(100, f"🟢 {a}")["active"][i]
@@ -38,6 +45,7 @@ def test_incremental_matches_replay_at_boundaries_and_after_expiry():
         (0, "🟡 Броварський район (Київська обл.)"),
         (4, "🛸 Бровари (Київська обл.)"),
         (10, "🔴 Київ"),
+        (10.5, "🟡 Київ\nВідбій червоної тривоги, жовта тривога ще триває."),
         (11, "🟢 Київ"),
         (45, "🟡 Бучанський район (Київська обл.)"),
         (90, "🟡 Київ"),

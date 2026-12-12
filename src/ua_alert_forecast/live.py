@@ -24,7 +24,7 @@ from . import history
 from .config import RAW_DIR, ROOT
 from .dataset import HORIZONS, build_table
 from .geo import REGIONS
-from .model import HorizonModel
+from .model import Ensemble, HorizonModel
 from .scrape import last_saved_id, make_client, to_row
 from .stream import LiveHistory
 from .train import LABEL_CHANNEL, LIVE_MODEL_PATH
@@ -49,22 +49,31 @@ async def fetch_new(client: TelegramClient, path: Path, after_id: int, channel: 
     return new
 
 
-def predict(models: dict, features: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Reuse the same numeric matrix for horizons with identical features."""
+def predict(models: dict, features: dict[str, np.ndarray], cache: dict | None = None) -> dict[str, np.ndarray]:
+    """Share predictions with the fresh toggle and numeric matrices across horizons."""
     matrices = {}
-    result = {}
-    for h, model in models.items():
-        if isinstance(model, HorizonModel) and isinstance(model.classifier, lgb.LGBMClassifier):
+    if cache is None:
+        cache = {}
+
+    def one(model: HorizonModel | Ensemble) -> np.ndarray:
+        if isinstance(model, Ensemble):
+            return np.mean([one(member) for member in model.members], axis=0)
+        if id(model) in cache:
+            return cache[id(model)]
+        if isinstance(model.classifier, lgb.LGBMClassifier):
             key = tuple(model.features)
             if key not in matrices:
                 matrices[key] = np.column_stack([features[c] for c in key]).astype(np.float32)
             raw = model.classifier.booster_.predict(matrices[key], num_threads=1)
-            result[h] = model.calibrator(raw)
+            p = model.calibrator(raw)
         else:
             table = pd.DataFrame(features)
             table["region"] = pd.Categorical(REGIONS, categories=REGIONS)
-            result[h] = model.predict(table)
-    return result
+            p = model.predict(table)
+        cache[id(model)] = p
+        return p
+
+    return {h: one(model) for h, model in models.items()}
 
 
 def ordered_clear(probabilities: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -80,11 +89,12 @@ def forecast(bundle: dict, stream: LiveHistory, now: pd.Timestamp) -> dict:
     with_kyiv = any("kyiv" in bundle[k].groups for k in ("config", "clear_config"))
     features = stream.features(now, with_kyiv=with_kyiv)
     start = predict(bundle["models"], features)
-    clear = ordered_clear(predict(bundle["clear_models"], features))
+    clear_cache = {}
+    clear = ordered_clear(predict(bundle["clear_models"], features, clear_cache))
     untested = "untested_models" in bundle
     if untested:
         ustart = predict(bundle["untested_models"], features)
-        uclear = ordered_clear(predict(bundle["untested_clear_models"], features))
+        uclear = ordered_clear(predict(bundle["untested_clear_models"], features, clear_cache))
     regions = [
         {
             "id": region,

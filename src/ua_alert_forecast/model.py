@@ -9,7 +9,7 @@ A `Config` describes one variant (feature groups, model family and settings, cal
 `experiments.py` compares variants, `train.py` fits the chosen one.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
 import lightgbm as lgb
@@ -37,6 +37,7 @@ CONFIDENT_WRONG_WEIGHT = 10.0
 CONFIDENT_RIGHT_WEIGHT = 3.0
 BOUND_Z = 2.576
 CONSERVATIVE_BINS = 20
+SHORT_HORIZONS = ("15m", "30m", "1h")
 Target = Literal["start", "clear"]  # siren starts (rows not under alert) / all-clear comes (rows under alert)
 
 
@@ -50,6 +51,7 @@ class Config:
     calibration: Calibration = "platt"
     calib_days: int = 21
     members: tuple["Config", ...] = ()  # non-empty: an ensemble averaging these configs' calibrated outputs
+    short_clear_partner: "Config | None" = None  # blend with the full-data model through one hour
     target: Target = "start"
     bound_z: float = BOUND_Z  # conservative calibration only: width of the Wilson bound (bigger = more cautious)
     step_minutes: int = 15  # forecast grid of the table `forecast train` / `fit-live` build for this config
@@ -214,6 +216,11 @@ def features_for(config: Config, horizon: Horizon, columns) -> list[str]:
 def fit(table: pd.DataFrame, horizon: Horizon, split: Split, config: Config) -> HorizonModel | Ensemble:
     if config.members:
         return Ensemble([fit(table, horizon, split, m) for m in config.members])
+    if config.short_clear_partner and horizon in SHORT_HORIZONS:
+        # Both members use all resolved labels before the test boundary, including the calibration week.
+        full = Split(split.calib_end, split.calib_end, split.test_end)
+        fresh = replace(config, short_clear_partner=None, calibration="none", calib_days=0)
+        return Ensemble([fit(table, horizon, full, fresh), fit(table, horizon, full, config.short_clear_partner)])
     features = features_for(config, horizon, table.columns)
     y = label(config.target, horizon)
     columns = ["ts", y, *features]

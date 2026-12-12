@@ -8,7 +8,10 @@ import numpy as np
 import pandas as pd
 
 from .alerts import KYIV_CITY, parse_post
-from .dataset import REFORM, THREAT_GROUPS, events_from_posts, kyiv_features, kyiv_features_blank, regional_features
+from .dataset import (
+    REFORM, SERIES_KEYS, THREAT_GROUPS, clearance_features, events_from_posts,
+    kyiv_features, kyiv_features_blank, regional_features,
+)
 from .geo import REGIONS
 from .places import COLUMNS, EXPIRY_NS, MINUTE, Places
 
@@ -34,6 +37,8 @@ class Region:
         if kind == "threat":
             self.times[_GROUP[detail]].append(ts)
             return
+        if detail in ("red", "yellow"):
+            self.times[detail].append(ts)
         for _ in self.places.expire(ts):
             pass
         if kind != "start" and place not in self.places.active:
@@ -93,7 +98,7 @@ class LiveHistory:
         def age(key: str) -> np.ndarray:
             return np.array([min((t - s[-1]) / MINUTE, 1440.) if s else 1440. for s in series[key]])[:, None]
 
-        series = {key: [r.times[key] for r in regions] for key in ("start", "end", "threat", *THREAT_GROUPS)}
+        series = {key: [r.times[key] for r in regions] for key in SERIES_KEYS}
         active = np.array([r.active_at(t) for r in regions])
         previous = np.array([r.active_at(t - 15 * MINUTE) for r in regions])
         local = now.tz_convert("Europe/Kyiv")
@@ -113,6 +118,7 @@ class LiveHistory:
             f[name] = np.where(active, (t - f[name]) / MINUTE, 0.)
         hour_ago = np.array([r.active_at(t - 60 * MINUTE) for r in regions])
         common = regional_features(count, age, active[:, None], previous[:, None], hour_ago[:, None])
+        common.update(clearance_features({k: f[k][:, None] for k in COLUMNS}, count, age))
         f.update({k: v[:, 0] for k, v in common.items()})
         if with_kyiv:
             events = events_from_posts({"date": ts, "text": text} for ts, text in self.recent)

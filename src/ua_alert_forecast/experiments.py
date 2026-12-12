@@ -5,6 +5,8 @@ over climatology across horizons (ties: lower calibration error); the rule was f
 Only the winner is then evaluated on the final test by `forecast train --config <name>`.
 """
 
+from dataclasses import replace
+
 import pandas as pd
 
 from .dataset import HORIZONS
@@ -16,6 +18,18 @@ FULL = ("time", "history", "threats", "neighbors", "national")
 SMALL = {"n_estimators": 200, "learning_rate": 0.05, "num_leaves": 15}
 DEFAULT = {"n_estimators": 300, "learning_rate": 0.05, "num_leaves": 31}
 BIG = {"n_estimators": 600, "learning_rate": 0.03, "num_leaves": 63}
+
+CLEAR_PLACES = Config(
+    "r11c_places", groups=FULL + ("wave", "clear", "recent", "places", "regime"),
+    groups_by_horizon={"6h": FULL + ("wave", "clear", "recent")}, lgbm=SMALL,
+    calib_days=7, calibration="conservative", bound_z=1.645, step_minutes=5, target="clear",
+)
+CLEAR_PHASE = Config(
+    "phase", target="clear", groups=CLEAR_PLACES.groups + ("phase",),
+    train_since="2026-05-01", half_life_days=45, step_minutes=5, calibration="none", calib_days=0,
+    lgbm={"n_estimators": 240, "learning_rate": 0.045, "num_leaves": 31,
+          "min_child_samples": 130, "reg_lambda": 4, "reg_alpha": 0.4},
+)
 
 CONFIGS = [
     # Which inputs matter
@@ -110,9 +124,8 @@ CONFIGS = [
            calibration="conservative", bound_z=1.645, step_minutes=5),
     Config("r9c_recent_cons", groups=FULL + ("wave", "clear", "recent"), lgbm=SMALL, calib_days=7,
            calibration="conservative", bound_z=1.645, step_minutes=5, target="clear"),
-    Config("r11c_places", groups=FULL + ("wave", "clear", "recent", "places", "regime"),
-           groups_by_horizon={"6h": FULL + ("wave", "clear", "recent")}, lgbm=SMALL,
-           calib_days=7, calibration="conservative", bound_z=1.645, step_minutes=5, target="clear"),
+    CLEAR_PLACES,
+    replace(CLEAR_PLACES, name="r12c_phase", short_clear_partner=CLEAR_PHASE),
     # Round r10: per-horizon feature groups, spatial at 15m/30m only. Against r9 on four windows it changed 1h
     # by +0.00004 and 6h by +0.00032 Brier (both intervals include zero), so r9 stays the pair to use.
     Config("r10s_recent_cons", groups=FULL + ("wave", "recent"),

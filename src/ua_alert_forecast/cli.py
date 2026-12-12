@@ -21,7 +21,7 @@ def main() -> None:
     p_exp.add_argument("--horizons", nargs="*", help="default: all")
     p_fit = sub.add_parser("fit-live", help="refit a config on all data for live mode -> data/live_model.pkl")
     p_fit.add_argument("--config", default="r9s_recent_cons", choices=[c.name for c in experiments.CONFIGS])
-    p_fit.add_argument("--clear-config", default="r11c_places", choices=[c.name for c in experiments.CONFIGS])
+    p_fit.add_argument("--clear-config", default="r12c_phase", choices=[c.name for c in experiments.CONFIGS])
     p_live = sub.add_parser("live", help="poll the alert channel, forecast now, serve the web page")
     p_live.add_argument("--host", default="127.0.0.1")
     p_live.add_argument("--port", type=int, default=8790)
