@@ -34,8 +34,8 @@ LABEL_CHANNEL = "UkraineAlarmSignal"
 
 def load_table(step_minutes: int, extra: str | None) -> pd.DataFrame:
     """Cached feature table. The base table is built once per grid step; a plugin's columns are cached next to it."""
-    cache = DATA / f"table_{step_minutes}m.parquet"
-    if not cache.exists():
+    cache = DATA / f"table_{step_minutes}m_places.parquet"
+    if not cache.exists() or cache.stat().st_mtime < (RAW_DIR / f"{LABEL_CHANNEL}.jsonl").stat().st_mtime:
         events = load_events(RAW_DIR / f"{LABEL_CHANNEL}.jsonl")
         start = max(events["ts"].min(), pd.Timestamp(HISTORY_START)) + pd.Timedelta(hours=24)
         table = build_table(events, start, events["ts"].max(), keep_active=True, step=pd.Timedelta(minutes=step_minutes))
@@ -43,8 +43,9 @@ def load_table(step_minutes: int, extra: str | None) -> pd.DataFrame:
     table = pd.read_parquet(cache)
     if extra:
         name = Path(extra).stem
-        cache = DATA / f"table_{step_minutes}m_{name}.parquet"
-        if cache.exists():
+        base = cache
+        cache = base.with_stem(f"{base.stem}_{name}")
+        if cache.exists() and cache.stat().st_mtime >= base.stat().st_mtime:
             return pd.read_parquet(cache)
         spec = importlib.util.spec_from_file_location(name, extra)
         module = importlib.util.module_from_spec(spec)

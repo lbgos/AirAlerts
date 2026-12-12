@@ -45,8 +45,13 @@ def test_kyiv_city_and_threats():
     assert summary("💥 Харківська обл.\nЗагроза артобстрілу.") == [("threat", "shelling", "kharkivska")]
 
 
+def test_downgrade():
+    assert summary("🟡 Харківський район (Харківська обл.)\nВідбій червоної тривоги, жовта тривога ще триває.") == [
+        ("downgrade", "yellow", "kharkivska")
+    ]
+
+
 def test_ignored_posts():
-    assert summary("🟡 Харківський район (Харківська обл.)\nВідбій червоної тривоги, жовта тривога ще триває.") == []
     assert summary("Мапа тривог станом на 12:00 – 29 вересня:\n\n🔴 Червона тривога у 28 районах") == []
     assert summary("🛸 Сімферополь (Крим)\nЗагроза застосування БПЛА.") == []
 

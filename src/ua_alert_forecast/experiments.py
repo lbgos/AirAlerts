@@ -110,6 +110,9 @@ CONFIGS = [
            calibration="conservative", bound_z=1.645, step_minutes=5),
     Config("r9c_recent_cons", groups=FULL + ("wave", "clear", "recent"), lgbm=SMALL, calib_days=7,
            calibration="conservative", bound_z=1.645, step_minutes=5, target="clear"),
+    Config("r11c_places", groups=FULL + ("wave", "clear", "recent", "places", "regime"),
+           groups_by_horizon={"6h": FULL + ("wave", "clear", "recent")}, lgbm=SMALL,
+           calib_days=7, calibration="conservative", bound_z=1.645, step_minutes=5, target="clear"),
     # Round r10: per-horizon feature groups, spatial at 15m/30m only. Against r9 on four windows it changed 1h
     # by +0.00004 and 6h by +0.00032 Brier (both intervals include zero), so r9 stays the pair to use.
     Config("r10s_recent_cons", groups=FULL + ("wave", "recent"),

@@ -117,7 +117,9 @@ class Platt:
     lr: LogisticRegression
 
     def __call__(self, raw: np.ndarray) -> np.ndarray:
-        return self.lr.predict_proba(_logit(raw))[:, 1]
+        # One fitted logit coefficient. Avoid sklearn input validation on each tiny live batch.
+        z = self.lr.coef_[0, 0] * _logit(raw).ravel() + self.lr.intercept_[0]
+        return 1 / (1 + np.exp(-z))
 
 
 def wilson(k: np.ndarray, n: np.ndarray, z: float = BOUND_Z) -> tuple[np.ndarray, np.ndarray]:
@@ -212,8 +214,13 @@ def features_for(config: Config, horizon: Horizon, columns) -> list[str]:
 def fit(table: pd.DataFrame, horizon: Horizon, split: Split, config: Config) -> HorizonModel | Ensemble:
     if config.members:
         return Ensemble([fit(table, horizon, split, m) for m in config.members])
-    parts = split.periods(table, horizon, config.target)
-    train, calib, y = parts["train"], parts["calib"], label(config.target, horizon)
+    features = features_for(config, horizon, table.columns)
+    y = label(config.target, horizon)
+    columns = ["ts", y, *features]
+    if "active" in table:
+        columns.append("active")
+    parts = split.periods(table[columns], horizon, config.target)
+    train, calib = parts["train"], parts["calib"]
     if config.train_grid_minutes:
         on_grid = lambda df: df[df["ts"].dt.minute % config.train_grid_minutes == 0]  # noqa: E731
         train, calib = on_grid(train), on_grid(calib)
@@ -221,7 +228,6 @@ def fit(table: pd.DataFrame, horizon: Horizon, split: Split, config: Config) -> 
         train = train[train["ts"] >= pd.Timestamp(config.train_since, tz="UTC")]
     if config.regions:
         train, calib = train[train["region"].isin(config.regions)], calib[calib["region"].isin(config.regions)]
-    features = features_for(config, horizon, table.columns)
     weights = 0.5 ** ((split.train_end - train["ts"]).dt.total_seconds() / 86400 / config.half_life_days)
     clf = make_classifier(config, features)
     step = "lgbmclassifier__" if config.family == "lgbm" else "logisticregression__"

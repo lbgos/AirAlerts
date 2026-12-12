@@ -39,7 +39,7 @@ OBLASTS = {
 }
 KYIV_CITY = "kyiv"
 
-EventKind = Literal["start", "end", "threat"]
+EventKind = Literal["start", "end", "threat", "downgrade"]
 
 # Section emoji -> (kind, detail). Detail is the alert level for starts, the threat type for threats.
 SECTION_KINDS: dict[str, tuple[EventKind, str]] = {
@@ -100,7 +100,7 @@ def parse_post(text: str, ts: datetime) -> list[AlertEvent]:
         kind, detail = SECTION_KINDS[emoji]
         # "Відбій червоної тривоги, жовта тривога ще триває": a downgrade of an ongoing alert, not a new start.
         if kind == "start" and "Відбій червоної" in section:
-            continue
+            kind, detail = "downgrade", "yellow"
         header, *rest = section.split("\n")
         header = header.removeprefix(emoji).strip()
         # List posts put one place per line, with "•" (current format) or without (pre-reform).

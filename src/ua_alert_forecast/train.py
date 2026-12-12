@@ -32,11 +32,12 @@ def load_table(with_radar: bool = True, step: pd.Timedelta = STEP, with_nebo: bo
     start = max(events["ts"].min(), pd.Timestamp(HISTORY_START)) + pd.Timedelta(hours=24)
     # Rows under alert are kept (all-clear models); start models filter them out in Split.periods.
     nebo = load_nebo(RAW_DIR / f"{NEBO_CHANNEL}.jsonl") if with_nebo else None
-    return build_table(events, start, end, radar=radar, keep_active=True, step=step, nebo=nebo)
+    return build_table(events, start, end, radar=radar, keep_active=True, step=step, nebo=nebo, compact=True)
 
 
 def train(config: Config) -> None:
-    table = load_table(step=pd.Timedelta(minutes=config.step_minutes))
+    table = load_table(with_radar=bool({"radar", "clear_radar"}.intersection(config.groups)),
+                       step=pd.Timedelta(minutes=config.step_minutes), with_nebo="nebo" in config.groups)
     test_end = table["ts"].max()
     models, metrics, rel = evaluate(table, test_end, config)
     suffix = "" if config.target == "start" else "_clear"

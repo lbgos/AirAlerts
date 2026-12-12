@@ -15,16 +15,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import lightgbm as lgb
+import numpy as np
 import pandas as pd
 from telethon import TelegramClient
 
 from . import history
 from .config import RAW_DIR, ROOT
-from .dataset import HORIZONS, build_table, events_from_posts
+from .dataset import HORIZONS, build_table
+from .geo import REGIONS
+from .model import HorizonModel
 from .scrape import last_saved_id, make_client, to_row
+from .stream import LiveHistory
 from .train import LABEL_CHANNEL, LIVE_MODEL_PATH
 
-HISTORY = pd.Timedelta(hours=30)  # features look back 24h; alerts opened before that can still be running
 POLL_SECONDS = 30
 # Collected only (appended to data/raw/), not used by the models: radar channels with oblast/city-level detail
 # (@raketa_trevoga deletes posts after ~2 days, so its history has to be recorded live before it can be tested).
@@ -36,11 +40,6 @@ WEB_DIR = Path(__file__).parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/ukraine.json": ("ukraine.json", "application/json")}
 
 
-def recent_posts(path: Path, since: pd.Timestamp) -> list[dict]:
-    with path.open() as f:
-        return [p for p in map(json.loads, f) if pd.Timestamp(p["date"]) >= since]
-
-
 async def fetch_new(client: TelegramClient, path: Path, after_id: int, channel: str = LABEL_CHANNEL) -> list[dict]:
     """Posts newer than `after_id`, oldest first, also appended to the raw dump."""
     new = [to_row(m) async for m in client.iter_messages(channel, min_id=after_id, reverse=True)]
@@ -50,22 +49,47 @@ async def fetch_new(client: TelegramClient, path: Path, after_id: int, channel: 
     return new
 
 
-def forecast(bundle: dict, posts: list[dict], now: pd.Timestamp) -> dict:
+def predict(models: dict, features: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Reuse the same numeric matrix for horizons with identical features."""
+    matrices = {}
+    result = {}
+    for h, model in models.items():
+        if isinstance(model, HorizonModel) and isinstance(model.classifier, lgb.LGBMClassifier):
+            key = tuple(model.features)
+            if key not in matrices:
+                matrices[key] = np.column_stack([features[c] for c in key]).astype(np.float32)
+            raw = model.classifier.booster_.predict(matrices[key], num_threads=1)
+            result[h] = model.calibrator(raw)
+        else:
+            table = pd.DataFrame(features)
+            table["region"] = pd.Categorical(REGIONS, categories=REGIONS)
+            result[h] = model.predict(table)
+    return result
+
+
+def ordered_clear(probabilities: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """An earlier all-clear implies a later horizon also contains it. Only lower conflicting estimates."""
+    result = probabilities.copy()
+    for short, long in (("30m", "1h"), ("15m", "30m")):
+        result[short] = np.minimum(result[short], result[long])
+    return result
+
+
+def forecast(bundle: dict, stream: LiveHistory, now: pd.Timestamp) -> dict:
     """Probabilities per region and horizon at `now`, plus which regions are under alert."""
-    events = events_from_posts(posts)
-    grid = pd.DatetimeIndex([now]).as_unit("ns")
-    table = build_table(events, now, now, grid=grid, keep_active=True)
-    start = {h: bundle["models"][h].predict(table) for h in HORIZONS}
-    clear = {h: bundle["clear_models"][h].predict(table) for h in HORIZONS}
-    untested = "untested_models" in bundle  # bundles fitted before the toggle existed have only the tested pair
+    with_kyiv = any("kyiv" in bundle[k].groups for k in ("config", "clear_config"))
+    features = stream.features(now, with_kyiv=with_kyiv)
+    start = predict(bundle["models"], features)
+    clear = ordered_clear(predict(bundle["clear_models"], features))
+    untested = "untested_models" in bundle
     if untested:
-        ustart = {h: bundle["untested_models"][h].predict(table) for h in HORIZONS}
-        uclear = {h: bundle["untested_clear_models"][h].predict(table) for h in HORIZONS}
+        ustart = predict(bundle["untested_models"], features)
+        uclear = ordered_clear(predict(bundle["untested_clear_models"], features))
     regions = [
         {
-            "id": row.region,
-            "active": bool(row.active),
-            "alert_minutes": round(row.clr_alert_minutes) if row.active else None,
+            "id": region,
+            "active": bool(features["active"][i]),
+            "alert_minutes": round(features["clr_alert_minutes"][i]) if features["active"][i] else None,
             # p: siren starts within h (regions not under alert); pc: all-clear within h (regions under alert)
             "p": {h: round(float(start[h][i]), 4) for h in HORIZONS},
             "pc": {h: round(float(clear[h][i]), 4) for h in HORIZONS},
@@ -73,11 +97,11 @@ def forecast(bundle: dict, posts: list[dict], now: pd.Timestamp) -> dict:
             **({"pu": {h: round(float(ustart[h][i]), 4) for h in HORIZONS},
                 "pcu": {h: round(float(uclear[h][i]), 4) for h in HORIZONS}} if untested else {}),
         }
-        for i, row in enumerate(table.itertuples())
+        for i, region in enumerate(REGIONS)
     ]
     return {
         "generated_at": now.isoformat(),
-        "last_post_at": posts[-1]["date"] if posts else None,
+        "last_post_at": stream.last_post_at,
         "model": bundle["config"].name,
         "clear_model": bundle["clear_config"].name,
         "trained_until": bundle["data_end"].isoformat(),
@@ -142,25 +166,37 @@ async def run(host: str, port: int) -> None:
     if not await client.is_user_authorized():
         raise SystemExit("not logged in: run `uv run forecast login` first")
     path = RAW_DIR / f"{LABEL_CHANNEL}.jsonl"
-    last_id = last_saved_id(path)
-    posts = recent_posts(path, pd.Timestamp.now(tz="UTC") - HISTORY)
-    collect_ids = {ch: last_saved_id(RAW_DIR / f"{ch}.jsonl") for ch in COLLECT_CHANNELS}
+    stream = LiveHistory()
+    with path.open() as f:
+        stream.update((json.loads(line) for line in f if line.endswith("\n")), pd.Timestamp.now(tz="UTC"))
+    await asyncio.gather(poll(client, path, stream, bundle, model_mtime), collect(client))
+
+
+async def poll(client: TelegramClient, path: Path, stream: LiveHistory, bundle: dict, model_mtime: float) -> None:
     while True:
         try:
             if LIVE_MODEL_PATH.stat().st_mtime != model_mtime:  # `forecast fit-live` wrote a newer model (daily refit)
                 bundle, model_mtime = pickle.loads(LIVE_MODEL_PATH.read_bytes()), LIVE_MODEL_PATH.stat().st_mtime
                 print(f"reloaded model, data until {bundle['data_end']:%Y-%m-%d %H:%M} UTC", flush=True)
+            new = await fetch_new(client, path, stream.last_id)
+            now = pd.Timestamp.now(tz="UTC").floor("s")
+            stream.update(new, now)
+            write_state(forecast(bundle, stream, now))
+            print(f"{now:%H:%M:%S} +{len(new)} posts", flush=True)
+        except Exception:
+            traceback.print_exc()  # keep serving the last state; Telethon reconnects on its own
+        await asyncio.sleep(POLL_SECONDS)
+
+
+async def collect(client: TelegramClient) -> None:
+    """Archive auxiliary feeds independently of the alert forecast."""
+    collect_ids = {ch: last_saved_id(RAW_DIR / f"{ch}.jsonl") for ch in COLLECT_CHANNELS}
+    while True:
+        try:
             for ch in COLLECT_CHANNELS:
                 got = await fetch_new(client, RAW_DIR / f"{ch}.jsonl", collect_ids[ch], ch)
-                collect_ids[ch] = got[-1]["id"] if got else collect_ids[ch]
-            new = await fetch_new(client, path, last_id)
-            if new:
-                last_id = new[-1]["id"]
-                posts += new
-            now = pd.Timestamp.now(tz="UTC").floor("s")
-            posts = [p for p in posts if pd.Timestamp(p["date"]) >= now - HISTORY]
-            write_state(forecast(bundle, posts, now))
-            print(f"{now:%H:%M:%S} +{len(new)} posts", flush=True)
+                if got:
+                    collect_ids[ch] = got[-1]["id"]
         except Exception:
             traceback.print_exc()  # keep serving the last state; Telethon reconnects on its own
         await asyncio.sleep(POLL_SECONDS)
